@@ -1,41 +1,67 @@
-name: Build SRS Rule
+name: Build sing-box SRS from AWAvenue-Ads-Rule
 
 on:
-  workflow_dispatch:
-  push:
-    paths:
-      - '**.json'
+  schedule:
+    # 每天 UTC 00:00（北京时间 08:00）自动检查并更新一次
+    - cron: '0 0 * * *'
+  workflow_dispatch: # 支持在 Actions 页面手动触发
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  build-srs:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout
+      - name: Checkout current repository
         uses: actions/checkout@v4
 
-      - name: Download sing-box (fixed version)
+      - name: Download latest sing-box
         run: |
-          curl -Lo sing-box.tar.gz https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz
-          tar zxf sing-box.tar.gz
-          cp sing-box-1.14.4-linux-amd64/sing-box .
-          chmod +x sing-box
+          LATEST_URL=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | jq -r '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url')
+          echo "Downloading: $LATEST_URL"
+          curl -L "$LATEST_URL" -o sing-box.tar.gz
+          tar -xzf sing-box.tar.gz
+          mv sing-box-*/sing-box /usr/local/bin/sing-box
+          chmod +x /usr/local/bin/sing-box
+          rm -rf sing-box.tar.gz sing-box-*
+          sing-box version
 
-      - name: Download AWAvenue ad rule
+      - name: Clone AWAvenue-Ads-Rule and compile JSON to SRS
         run: |
-          curl -Lo AWAvenue-Ads-Rule-Singbox.json https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Singbox.json
-          curl -Lo AWAvenue-Ads-Rule-Singbox-No.Privacy.json https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Singbox-No.Privacy.json
-          curl -Lo AWAvenue-Ads-Rule-Singbox-No.Unwelcome.json https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Singbox-No.Unwelcome.json
-          curl -Lo AWAvenue-Ads-Rule-Singbox-Only.Ads.json https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Singbox-Only.Ads.json
+          git clone --depth 1 https://github.com/TG-Twilight/AWAvenue-Ads-Rule.git upstream
+          mkdir -p srs
 
-      - name: Convert JSON to SRS
+          FOUND=0
+          while IFS= read -r -d '' json_file; do
+            FOUND=1
+            base_name=$(basename "$json_file" .json)
+            echo "Compiling: $json_file -> srs/${base_name}.srs"
+            sing-box rule-set compile --output "srs/${base_name}.srs" "$json_file"
+          done < <(find upstream/Filters -type f -iname "*sing*.json" -print0)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "未在 upstream/Filters 中找到名称包含 sing 的 .json 文件，改为尝试编译所有 .json 文件："
+            while IFS= read -r -d '' json_file; do
+              base_name=$(basename "$json_file" .json)
+              echo "Compiling: $json_file -> srs/${base_name}.srs"
+              sing-box rule-set compile --output "srs/${base_name}.srs" "$json_file"
+            done < <(find upstream/Filters -type f -name "*.json" -print0)
+          fi
+
+          rm -rf upstream
+          ls -lh srs/
+
+      - name: Commit and push SRS files
         run: |
-          ./sing-box rule-set compile --output AWAvenue-Ads-Rule-Singbox.srs AWAvenue-Ads-Rule-Singbox.json
-          ./sing-box rule-set compile --output AWAvenue-Ads-Rule-Singbox-No.Privacy.srs AWAvenue-Ads-Rule-Singbox-No.Privacy.json
-          ./sing-box rule-set compile --output AWAvenue-Ads-Rule-Singbox-No.Unwelcome.srs AWAvenue-Ads-Rule-Singbox-No.Unwelcome.json
-          ./sing-box rule-set compile --output AWAvenue-Ads-Rule-Singbox-Only.Ads.srs AWAvenue-Ads-Rule-Singbox-Only.Ads.json
-
-      - name: Commit and push
-        uses: EndBug/add-and-commit@v9
-        with:
-          message: Auto build SRS rule
-          add: "*.srs"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add srs/
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Update AWAvenue-Ads-Rule SRS files ($(date -u '+%Y-%m-%d'))"
+            git push
+          fi
